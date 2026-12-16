@@ -387,8 +387,8 @@ pub struct ChallengeResponseSession {
         as = "serde_with::base64::Base64<serde_with::base64::UrlSafe, serde_with::formats::Unpadded>"
     )]
     nonce: Vec<u8>,
-    #[serde_as(as = "chrono::DateTime<chrono::Utc>")]
-    expiry: chrono::NaiveDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    expiry: time::OffsetDateTime,
     accept: Vec<String>,
     status: String,
     evidence: Option<EvidenceBlob>,
@@ -870,7 +870,7 @@ mod tests {
                 accept: vec!["application/vnd.1".to_string()],
                 evidence: None,
                 result: None,
-                expiry: chrono::Utc::now().naive_utc(),
+                expiry: time::OffsetDateTime::now_utc(),
             });
 
         Mock::given(method("POST"))
@@ -937,7 +937,7 @@ mod tests {
             accept: vec!["application/vnd.1".to_string()],
             evidence: Some(evidence),
             result: Some(attestation_result.clone()),
-            expiry: chrono::Utc::now().naive_utc(),
+            expiry: time::OffsetDateTime::now_utc(),
         });
 
         Mock::given(method("POST"))

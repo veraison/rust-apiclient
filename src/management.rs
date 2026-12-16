@@ -6,10 +6,10 @@ use crate::{
     http::{ConfigureHttp, HttpClientBuilder},
     Error,
 };
-use chrono::{DateTime, Utc};
 use http_cache_reqwest::{CacheMode, HttpCacheOptions};
 use reqwest::{header, StatusCode};
 use std::{path::PathBuf, str::FromStr, time::Duration};
+use time::OffsetDateTime;
 use url::Url;
 use uuid::Uuid;
 
@@ -31,7 +31,8 @@ pub struct Policy {
     /// of a policy.
     pub uuid: Uuid,
     /// ctime is the creation time of the policy.
-    pub ctime: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub ctime: OffsetDateTime,
     /// name is the name of the policy. It's a short descriptor for the
     /// rules in the policy.
     pub name: String,
