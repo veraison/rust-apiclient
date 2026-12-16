@@ -411,7 +411,7 @@ mod tests {
     use super::*;
     use crate::{
         auth::{Authenticator, Oauth2Authenticator},
-        DiscoveryBuilder, ServiceState,
+        DiscoveryBuilder,
     };
     use serde_json::json;
     use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
@@ -758,7 +758,6 @@ executables = APPROVED_RT {
                     .set_body_json(json!({
                         "attestation-schemes": ["ARM_CCA"],
                         "version": "0.0.2608+f7d0bd7",
-                        "service-state": "READY",
                         "api-endpoints": {
                             "createPolicy": create_policy_endpoint,
                             "activatePolicy": activate_policy_endpoint,
@@ -846,7 +845,6 @@ executables = APPROVED_RT {
             .await
             .expect("failed to get management endpoint details");
 
-        assert_eq!(management_api.service_state(), &ServiceState::Ready);
         assert!(management_api
             .attestation_schemes()
             .contains(&"ARM_CCA".to_string()));

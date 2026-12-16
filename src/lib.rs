@@ -413,16 +413,6 @@ pub struct EvidenceBlob {
     value: Vec<u8>,
 }
 
-/// Enumerates the four possible states that the service can be in.
-#[derive(Debug, PartialEq, serde::Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum ServiceState {
-    Down,
-    Initializing,
-    Ready,
-    Terminating,
-}
-
 /// This object models the state and capabilities of the verification API in the Veraison service.
 ///
 /// An instance of this struct is returned from [`Discovery::get_verification_api()`].
@@ -432,7 +422,6 @@ pub struct VerificationApi {
     ear_verification_key: jsonwebkey::JsonWebKey,
     media_types: Vec<String>,
     version: String,
-    service_state: ServiceState,
     api_endpoints: std::collections::HashMap<String, String>,
 }
 
@@ -592,11 +581,6 @@ impl VerificationApi {
         self.version.as_ref()
     }
 
-    /// Indicates whether the service is starting, ready, terminating or down.
-    pub fn service_state(&self) -> &ServiceState {
-        &self.service_state
-    }
-
     /// Gets the API endpoint associated with a specific endpoint name.
     ///
     /// Returns `None` if there is no API endpoint with the given name, otherwise returns
@@ -627,7 +611,6 @@ impl VerificationApi {
 pub struct ManagementApi {
     attestation_schemes: Vec<String>,
     version: String,
-    service_state: ServiceState,
     api_endpoints: std::collections::HashMap<String, String>,
 }
 
@@ -673,11 +656,6 @@ impl ManagementApi {
     /// Obtains the version of the service.
     pub fn version(&self) -> &str {
         self.version.as_ref()
-    }
-
-    /// Indicates whether the service is starting, ready, terminating or down.
-    pub fn service_state(&self) -> &ServiceState {
-        &self.service_state
     }
 
     /// Gets an API endpoint by a known typed endpoint or an arbitrary endpoint name.
@@ -1045,7 +1023,6 @@ mod tests {
                 "application/psa-attestation-token"
             ],
             "version": "commit-cb11fa0",
-            "service-state": "READY",
             "api-endpoints": {
                 "newChallengeResponseSession": "/challenge-response/v1/newSession"
             }
@@ -1071,7 +1048,6 @@ mod tests {
             .expect("Failed to get verification endpoint details.");
 
         // Check that we've pulled and deserialized everything that we expect
-        assert_eq!(verification_api.service_state, ServiceState::Ready);
         assert_eq!(verification_api.version, String::from("commit-cb11fa0"));
         assert_eq!(verification_api.media_types.len(), 5);
         assert_eq!(
@@ -1120,7 +1096,6 @@ mod tests {
                 "TPM_ENACTTRUST"
             ],
             "version": "0.0.2608+6fbd4b8",
-            "service-state": "READY",
             "api-endpoints": {
                 "activatePolicy": "/management/v1/policy/:scheme/:uuid/activate",
                 "createPolicy": "/management/v1/policy/:scheme",
@@ -1151,7 +1126,6 @@ mod tests {
             .expect("Failed to get management endpoint details.");
 
         // Check that we've pulled and deserialized everything that we expect
-        assert_eq!(management_api.service_state, ServiceState::Ready);
         assert_eq!(management_api.version, String::from("0.0.2608+6fbd4b8"));
         assert_eq!(management_api.attestation_schemes.len(), 7);
         assert_eq!(
@@ -1172,7 +1146,6 @@ mod tests {
         let api = ManagementApi {
             attestation_schemes: Vec::new(),
             version: String::new(),
-            service_state: ServiceState::Ready,
             api_endpoints: std::collections::HashMap::from([
                 (
                     "getPolicies".to_string(),
