@@ -16,7 +16,16 @@ use http_cache_reqwest::CACacheManager;
 #[cfg(feature = "memory-caching")]
 use http_cache_reqwest::{MokaCache, MokaManager};
 
-use reqwest::{Certificate, ClientBuilder};
+use reqwest::ClientBuilder;
+use rustls::{
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{
+        aws_lc_rs::{self, kx_group},
+        verify_tls12_signature, verify_tls13_signature, CryptoProvider,
+    },
+    DigitallySignedStruct, RootCertStore, SignatureScheme,
+};
+use rustls_pki_types::{pem::PemObject, CertificateDer, ServerName, UnixTime};
 
 use http::Extensions;
 use reqwest_middleware::Result as MiddlewareResult;
@@ -31,6 +40,63 @@ use crate::{
 
 /// Timeout applied to every HTTP request unless overridden with [ConfigureHttp::with_timeout].
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Returns a rustls [CryptoProvider] backed by `aws-lc-rs` that prioritizes RFC 10024
+/// post-quantum hybrid ML-KEM key exchange groups (`X25519MLKEM768`, `SECP256R1MLKEM768`)
+/// ahead of `SECP384R1` classical fallback (excluding 128-bit classical `X25519` and `SECP256R1`).
+///
+/// Note: `rustls` 0.23's `aws_lc_rs` provider does not yet expose `SecP384r1MLKEM1024`;
+/// `X25519MLKEM768` and `SECP256R1MLKEM768` both interoperate with Veraison's Go 1.27
+/// HTTPS frontends.
+pub fn default_pqc_crypto_provider() -> CryptoProvider {
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        kx_group::X25519MLKEM768,
+        kx_group::SECP256R1MLKEM768,
+        kx_group::SECP384R1,
+    ];
+    provider
+}
+
+#[derive(Debug)]
+struct NoCertificateVerification {
+    supported: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.supported)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.supported)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported.supported_schemes()
+    }
+}
 
 struct AuthenticationMiddleware {
     authenticator: Arc<Mutex<Box<dyn Authenticator + Send>>>,
@@ -219,29 +285,69 @@ impl HttpClientBuilder {
         self
     }
 
-    /// Instantiate the client with the desired configuration.
-    pub fn build(self) -> Result<ClientWithMiddleware, Error> {
-        let mut http_client_builder: ClientBuilder = reqwest::ClientBuilder::new();
+    fn build_tls_config(&self) -> Result<rustls::ClientConfig, Error> {
+        let provider = Arc::new(default_pqc_crypto_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| Error::ConfigError(format!("failed to configure TLS versions: {e}")))?;
 
-        if self.no_check_certificate {
-            http_client_builder = http_client_builder.tls_danger_accept_invalid_certs(true);
+        let mut tls_config = if self.no_check_certificate {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoCertificateVerification {
+                    supported: provider.signature_verification_algorithms,
+                }))
+                .with_no_client_auth()
         } else {
-            for root_cert in self.root_certificates {
+            let mut root_store = RootCertStore::empty();
+            let native_certs = rustls_native_certs::load_native_certs();
+            for cert in native_certs.certs {
+                let _ = root_store.add(cert);
+            }
+
+            for root_cert in &self.root_certificates {
                 let mut buf = Vec::new();
-                File::open(&root_cert)?.read_to_end(&mut buf)?;
-                let certs = Certificate::from_pem_bundle(&buf)?;
-                if certs.is_empty() {
+                File::open(root_cert)?.read_to_end(&mut buf)?;
+                let mut added = 0usize;
+                for cert_res in CertificateDer::pem_slice_iter(&buf) {
+                    let cert = cert_res.map_err(|e| {
+                        Error::ConfigError(format!(
+                            "failed to parse certificate in {:?}: {e}",
+                            root_cert
+                        ))
+                    })?;
+                    root_store.add(cert).map_err(|e| {
+                        Error::ConfigError(format!(
+                            "failed to add certificate from {:?}: {e}",
+                            root_cert
+                        ))
+                    })?;
+                    added += 1;
+                }
+                if added == 0 {
                     return Err(Error::ConfigError(format!(
                         "no certificates found in {:?}",
                         root_cert
                     )));
                 }
-                http_client_builder = http_client_builder.tls_certs_merge(certs);
             }
-        }
+
+            builder
+                .with_root_certificates(root_store)
+                .with_no_client_auth()
+        };
+
+        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(tls_config)
+    }
+
+    /// Instantiate the client with the desired configuration.
+    pub fn build(self) -> Result<ClientWithMiddleware, Error> {
+        let tls_config = self.build_tls_config()?;
+        let http_client_builder: ClientBuilder = reqwest::ClientBuilder::new();
 
         let http_client = http_client_builder
-            .use_rustls_tls()
+            .tls_backend_preconfigured(tls_config)
             .timeout(self.timeout)
             .build()?;
 
@@ -290,6 +396,95 @@ impl Default for HttpClientBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::{crypto::SupportedKxGroup, NamedGroup, ServerConfig};
+    use rustls_pki_types::PrivateKeyDer;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    const TEST_CA_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIB2jCCAWCgAwIBAgIURDRDmzLvKfUJ8UBhdOzVPZCdgWgwCgYIKoZIzj0EAwIw\n\
+GzEZMBcGA1UEAwwQVmVyYWlzb24gVGVzdCBDQTAgFw0yNjEyMjExNzEyNTFaGA8y\n\
+MDUxMDgxMjE3MTI1MVowGzEZMBcGA1UEAwwQVmVyYWlzb24gVGVzdCBDQTB2MBAG\n\
+ByqGSM49AgEGBSuBBAAiA2IABJazKcIdxWqtCS1AOfTPSb5QQ9VTbi+mrfZi3PsP\n\
+/LglVPTYPRIbK3xRuTmd4XiSzh3bw2CmJYFgkHH6PLC9fC+f9MwSwwUnppo061/6\n\
+7h1w1LtDpNaHWYgjGe+f0yKGBKNjMGEwHQYDVR0OBBYEFH2EHV6siGj2j1AqsEKj\n\
+bJ2+RTg9MB8GA1UdIwQYMBaAFH2EHV6siGj2j1AqsEKjbJ2+RTg9MA8GA1UdEwEB\n\
+/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA2gAMGUCMH4mBU1j\n\
+zvXRI8bBoaB8TP8Zx3vVtDsmTqhTQEX17gL9St/h6kcQ6DWCbChCjDIKPAIxAN1+\n\
+/hxXEFjKNg/vZl1S+Gty+LVydCJIlpriWFfKAdn0efSGLY8LwTPAHDQGt3HW1Q==\n\
+-----END CERTIFICATE-----\n";
+
+    const TEST_SERVER_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIICBDCCAYmgAwIBAgIUBExBDoIqi40GK5cQ6Q4R9N/BD+cwCgYIKoZIzj0EAwIw\n\
+GzEZMBcGA1UEAwwQVmVyYWlzb24gVGVzdCBDQTAgFw0yNjEyMjExNzEyNTFaGA8y\n\
+MDUxMDgxMjE3MTI1MVowFDESMBAGA1UEAwwJbG9jYWxob3N0MHYwEAYHKoZIzj0C\n\
+AQYFK4EEACIDYgAEAEJx2Tm/WHzFgijEIDv/0fKUasopqMugK91gq7ZqrV/E1Qo/\n\
+agLA21fbPO4AW8KAvqSc5eagox5md/sxFyQoBBZ9Rs12hW6YWtNsJ6/eX//Tecuo\n\
+LWIYhVDWQ9Uc5QD9o4GSMIGPMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeA\n\
+MBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAA\n\
+ATAdBgNVHQ4EFgQUHr9kO4rWaetHj2Z9uEhUlLuyhKMwHwYDVR0jBBgwFoAUfYQd\n\
+XqyIaPaPUCqwQqNsnb5FOD0wCgYIKoZIzj0EAwIDaQAwZgIxAKf2Ss4MVSKmYrRP\n\
+s9KOVxuv9zl4a5JKLnd3BvegW/SNY7gOz3ygJl9UVHY4UJkkiQIxANXqODLyamQp\n\
+0JwVYjqGl1s3SEnI3BTCOebpGuUiex2/3ICHEf2S9B+wkCciNTjE/g==\n\
+-----END CERTIFICATE-----\n";
+
+    const TEST_SERVER_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDAKL2dTsymJ9j4EkS+z\n\
+IY161cRUAsy0BtMZZFKa61/bBgbmC4HN5Wxwh9c19E4DE5ahZANiAAQAQnHZOb9Y\n\
+fMWCKMQgO//R8pRqyimoy6Ar3WCrtmqtX8TVCj9qAsDbV9s87gBbwoC+pJzl5qCj\n\
+HmZ3+zEXJCgEFn1GzXaFbpha02wnr95f/9N5y6gtYhiFUNZD1RzlAP0=\n\
+-----END PRIVATE KEY-----\n";
+
+    async fn spawn_tls_test_server(
+        kx_groups: Vec<&'static dyn SupportedKxGroup>,
+    ) -> (
+        u16,
+        tempfile::NamedTempFile,
+        tokio::task::JoinHandle<Option<NamedGroup>>,
+    ) {
+        let mut cert_file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut cert_file, TEST_CA_CERT_PEM.as_bytes()).unwrap();
+
+        let certs = CertificateDer::pem_slice_iter(TEST_SERVER_CERT_PEM.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(TEST_SERVER_KEY_PEM.as_bytes()).unwrap();
+
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups = kx_groups;
+
+        let mut server_config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let handle = tokio::spawn(async move {
+            let (tcp_stream, _) = listener.accept().await.ok()?;
+            let mut tls_stream = acceptor.accept(tcp_stream).await.ok()?;
+            let group = tls_stream
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name());
+            let mut buf = [0u8; 512];
+            let _ = tls_stream.read(&mut buf).await;
+            let _ = tls_stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            let _ = tls_stream.shutdown().await;
+            group
+        });
+
+        (port, cert_file, handle)
+    }
 
     #[test]
     fn timeout_defaults_to_15_seconds_and_is_configurable() {
@@ -301,5 +496,95 @@ mod tests {
                 .timeout,
             Duration::from_secs(60)
         );
+    }
+
+    #[test]
+    fn pqc_crypto_provider_prioritizes_hybrid_mlkem_with_p384_fallback() {
+        let provider = default_pqc_crypto_provider();
+        let names: Vec<NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            names,
+            vec![
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::secp256r1MLKEM768,
+                NamedGroup::secp384r1,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_client_negotiates_x25519mlkem768_hybrid() {
+        let (port, cert_file, server_handle) =
+            spawn_tls_test_server(vec![kx_group::X25519MLKEM768, kx_group::SECP384R1]).await;
+
+        let client = HttpClientBuilder::new()
+            .with_root_certificate(cert_file.path().to_path_buf())
+            .build()
+            .unwrap();
+
+        let resp = client
+            .get(format!("https://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            server_handle.await.unwrap(),
+            Some(NamedGroup::X25519MLKEM768)
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_client_negotiates_secp256r1mlkem768_hybrid() {
+        let (port, cert_file, server_handle) =
+            spawn_tls_test_server(vec![kx_group::SECP256R1MLKEM768]).await;
+
+        let client = HttpClientBuilder::new()
+            .with_root_certificate(cert_file.path().to_path_buf())
+            .build()
+            .unwrap();
+
+        let resp = client
+            .get(format!("https://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            server_handle.await.unwrap(),
+            Some(NamedGroup::secp256r1MLKEM768)
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_client_falls_back_to_secp384r1_and_rejects_classical_p256_x25519_only() {
+        let (p384_port, cert_file, p384_handle) =
+            spawn_tls_test_server(vec![kx_group::SECP384R1]).await;
+
+        let client = HttpClientBuilder::new()
+            .with_root_certificate(cert_file.path().to_path_buf())
+            .build()
+            .unwrap();
+
+        let resp = client
+            .get(format!("https://127.0.0.1:{p384_port}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(p384_handle.await.unwrap(), Some(NamedGroup::secp384r1));
+
+        let (p256_port, _cert_file2, p256_handle) =
+            spawn_tls_test_server(vec![kx_group::SECP256R1, kx_group::X25519]).await;
+
+        let err = client
+            .get(format!("https://127.0.0.1:{p256_port}/"))
+            .send()
+            .await;
+        assert!(
+            err.is_err(),
+            "classical P-256/X25519-only server should be rejected"
+        );
+        assert_eq!(p256_handle.await.unwrap(), None);
     }
 }
