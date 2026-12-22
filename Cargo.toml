@@ -28,11 +28,14 @@ mediatype = "0.23.0"
 uritemplate-next = "0.2.0"
 uuid = { version = "1.26.1", features = ["serde", "v4"] }
 serde_json = "1.0.151"
-oauth2 = "5.0.0"
+oauth2 = { version = "5.0.0", default-features = false }
 async-trait = "0.1.92"
 http = "1.5.0"
 mime = "0.3.17"
 zeroize = { version = "1.9.0", features = ["serde"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-native-certs = "0.8.4"
+rustls-pki-types = { version = "1.15.1", features = ["std"] }
 
 [features]
 memory-caching = [ "http-cache-reqwest/manager-moka" ]
@@ -46,3 +49,4 @@ features = ["base64"]
 wiremock = "=0.6.5"
 async-std = { version = "1.6.5", features = ["attributes", "tokio1"] }
 tempfile = "3.26.0"
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12"] }
