@@ -22,7 +22,7 @@ serde = "1.0.216"
 time = { version = "0.3", features = ["serde-well-known"] }
 jsonwebkey = { version = "0.4.0", features = ["pkcs-convert"] }
 tokio = { version = "1.43.0", features = ["full"] }
-coserv-rs = { git = "https://github.com/veraison/coserv-rs.git", rev = "15121e8" }
+coserv-rs = { git = "https://github.com/veraison/coserv-rs.git", rev = "fef25c8" }
 ciborium = { version = "^0.2" }
 mediatype = "0.23.0"
 uritemplate-next = "0.2.0"
